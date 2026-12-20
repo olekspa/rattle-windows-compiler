@@ -1,0 +1,6 @@
+#![dialect(Rust)]
+#[inline(never)]
+pub fn blend(x: u64, y: u64) -> u64 {
+    (x ^ y).wrapping_mul(37).wrapping_add(x)
+}
+fn main() -> u8 { blend(3, 9) as u8 }

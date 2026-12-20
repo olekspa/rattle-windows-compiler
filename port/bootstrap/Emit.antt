@@ -1,0 +1,114 @@
+-- Windows stage-zero layout over the original MIR and RattleMini code generator.
+-- Keep the internal ABI. No ELF image is constructed. Every referenced item
+-- must have a place, and invalid code is an error, never an overflow stub.
+from RattleWin.Front use lower
+from RattleDenotation.Program use Program
+from RattleLanguage.Types use no_args
+from Rattle.object.types use symbol-Runtime as Runtime
+from RattleMini.Item use Item, Places, function_item, routine_item, descriptor_item, table_item, static_item
+from RattleMini.Control use compiled
+from RattleMini.Code use is_valid, bytes_of, mentions_before
+from RattleMini.Chunks use Datum, Chunk, literal, zeros, pointer, total, needs_in, bytes_in, size_of
+from RattleMini.Data use descriptor_datum, static_datum, table_datum
+from RattleMini.Linker.Directory use same_item
+from RattleMini.Survey use callee
+from RattleReference.Names.Crates use Crate
+from RattleReference.Prelude use
+    List, Option, some, none, true, false, [], length, find,
+    accepted, refused, ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌==◌, ◌∷◌, ◌++◌, if◌then◌else◌
+from std.Option use bind
+
+pub record Block : Type 0 where
+  pub key : Item
+  pub start : ℕ
+  pub datum : Datum
+
+abbrev location : List Block → Places
+location _ (routine_item Runtime.Overflow) = some 0
+location _ (routine_item Runtime.Panic) = some 2
+location _ (routine_item Runtime.MapPages) = some 4
+location _ (routine_item Runtime.UnmapPages) = some 9
+location _ (routine_item Runtime.RemapPages) = some 14
+location _ (routine_item Runtime.Wait) = some 19
+location _ (routine_item Runtime.Wake) = some 24
+location blocks key = bind (find (λ b. same_item b.key key) blocks) λ b. some b.start
+
+abbrev align : ℕ → ℕ → ℕ
+align n a = ((n + a - 1) / a) * a
+
+mod _ (p : Program) where
+  abbrev material : Places → ℕ → Item → Option Datum
+  material places start (function_item f) =
+      let code = compiled p.declarations places (p.functions f.id) f start in
+      if is_valid code then some (record {
+        align = 16; is_writable = false; chunks = [ literal (bytes_of code) ];
+      }) else none
+  material _ _ (descriptor_item it) = some (descriptor_datum it)
+  material _ _ (table_item it) = table_datum p.declarations it
+  material places _ (static_item id) = if id == 2001 then some (record {
+    align = 4096; is_writable = false; chunks = [ zeros 4096 ];
+  }) else
+      bind (find (λ s. s.id == id) p.statics) (static_datum p.declarations (λ _. true) places)
+  -- Kind 5 carries an item ID and four reserved words, replaced by a
+  -- five-byte relative tail jump in the COFF writer.
+  material _ _ (routine_item Runtime.Spawn) = some (record {
+    align = 1; is_writable = false; chunks = [ zeros 5 ];
+  })
+  material _ _ (routine_item (Runtime.SystemCall id)) = some (record {
+    align = 1; is_writable = false; chunks = [ literal [ id, 0, 0, 0, 0 ] ];
+  })
+  material _ _ _ = none
+
+  abbrev needs : Item → Datum → List Item
+  needs (function_item f) _ =
+      mentions_before (compiled p.declarations (λ _. some 0) (p.functions f.id) f 0) []
+  needs _ payload = needs_in payload.chunks
+
+  abbrev discover : ℕ → ℕ → List Block → List Item → Option (List Block)
+  discover _ _ done [] = some done
+  discover zero _ _ _ = none
+  discover (suc fuel) cursor done (key ∷ rest) = elim (location done key) [
+    | some _ ↦ discover fuel cursor done rest
+    | none ↦ bind (material (λ _. some 0) 0 key) λ payload.
+        let base = if payload.is_writable then align cursor 4096 else cursor in
+        let start = align base payload.align in
+        let after = start + total payload.chunks in
+        let next = if payload.is_writable then align (if after == start then after + 1 else after) 4096 else after in
+        let block : Block = record { key = key; start = start; datum = payload } in
+        discover fuel next (block ∷ done) (needs key payload ++ rest)
+  ]
+
+-- Each pointer becomes an IMAGE_REL_AMD64_ADDR64 relocation.
+abbrev pointers : Places → ℕ → List Chunk → Option (List ℕ)
+pointers _ _ [] = some []
+pointers places pos (pointer key addend ∷ rest) =
+    bind (places key) λ target. bind (pointers places (pos + 8) rest) λ later.
+      some (pos ∷ target ∷ addend ∷ later)
+pointers places pos (first ∷ rest) = pointers places (pos + size_of first) rest
+
+abbrev emit : Program → Places → List Block → Option (List ℕ)
+emit _ _ [] = some []
+emit p places (b ∷ rest) =
+    bind (material p places b.start b.key) λ payload.
+      bind (pointers places 0 payload.chunks) λ refs.
+        bind (emit p places rest) λ later.
+          let bytes = bytes_in payload.chunks in
+          let kind : ℕ = elim b.key [
+            | function_item _ ↦ 1
+            | routine_item Runtime.Spawn ↦ 7
+            | routine_item _ ↦ 5
+            | static_item id ↦ if id == 2001 then 4 else if payload.is_writable then 3 else 2
+            | _ ↦ if payload.is_writable then 3 else 2
+          ] in
+          if length bytes == total b.datum.chunks then
+              some ([ kind, b.start, length bytes, length refs ] ++ bytes ++ refs ++ later)
+          else none
+
+abbrev pub generate : List Crate → Option (List ℕ)
+generate crates = elim (lower crates tt) [
+  | refused _ ↦ none
+  | accepted ((p, id), _) ↦
+      let entry = function_item (callee id no_args) in
+      bind (discover p 100000 32 [] [ entry ]) λ blocks.
+        emit p (location blocks) blocks
+]

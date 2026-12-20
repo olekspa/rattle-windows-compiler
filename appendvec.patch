@@ -1,0 +1,99 @@
+diff --git a/src/antt/crates/antt-appendvec/src/reserve.rs b/src/antt/crates/antt-appendvec/src/reserve.rs
+index cd1cd25..e0513a5 100644
+--- a/src/antt/crates/antt-appendvec/src/reserve.rs
++++ b/src/antt/crates/antt-appendvec/src/reserve.rs
+@@ -21,6 +21,7 @@ const CHUNK: usize = 64 << 20;
+ /// reservation is mapped accessible at once and [`Region::ensure_writable`] only moves the
+ /// frontier. `false` in every other build, where its two uses fold away — and harmless were it
+ /// ever true of one.
++#[cfg(not(windows))]
+ const MIRI: bool = cfg!(miri);
+ 
+ /// Why a reservation failed.
+@@ -92,6 +93,10 @@ impl std::error::Error for ReserveError {}
+ /// The process's address-space limit (`RLIMIT_AS`, what `ulimit -v` sets), in bytes, if it
+ /// has a finite one: what every reservation here counts against. For a caller sizing its
+ /// reservations to fit (antt's default arena under a limit).
++#[cfg(windows)]
++pub fn address_space_limit() -> Option<usize> { None }
++
++#[cfg(not(windows))]
+ pub fn address_space_limit() -> Option<usize> {
+     let mut rl = libc::rlimit {
+         rlim_cur: 0,
+@@ -142,6 +147,12 @@ impl Region {
+         if len > isize::MAX as usize {
+             return Err(ReserveError::TooLarge);
+         }
++        #[cfg(windows)]
++        // SAFETY: Reserve private, inaccessible virtual space, without committing it.
++        let start = NonNull::new(unsafe { VirtualAlloc(std::ptr::null_mut(),len,0x2000,1) })
++            .ok_or_else(|| ReserveError::Refused { bytes: len, errno: errno() })?;
++        #[cfg(not(windows))]
++        let start = {
+         let access = if MIRI {
+             libc::PROT_READ | libc::PROT_WRITE
+         } else {
+@@ -168,6 +179,8 @@ impl Region {
+             });
+         }
+         let start = NonNull::new(p.cast::<u8>()).expect("mmap returned null without MAP_FAILED");
++            start
++        };
+         Ok(Region {
+             start,
+             len,
+@@ -196,6 +209,13 @@ impl Region {
+         );
+         // advance by whole chunks, never past the reservation
+         let want = upto.div_ceil(CHUNK).saturating_mul(CHUNK).min(self.len);
++        #[cfg(windows)]
++        {
++            // SAFETY: Both endpoints are page-aligned within the live reservation.
++            let p = unsafe { VirtualAlloc(self.start.as_ptr().add(have),want-have,0x1000,4) };
++            if p.is_null() { return Err(errno()); }
++        }
++        #[cfg(not(windows))]
+         if !MIRI {
+             // SAFETY: [start + have, start + want) lies inside this mapping (want <= len), is
+             // page-aligned at both ends (have and want are multiples of CHUNK or equal len, all
+@@ -222,11 +242,27 @@ impl Drop for Region {
+         // SAFETY: start/len are exactly the mapping reserve made; it is unmapped once, here,
+         // when the last owner (the AppendVec, dropped after every Reader and the Writer, which
+         // hold Arcs to it) goes.
++        #[cfg(windows)]
++        // SAFETY: Release the entire unique reservation at its original base.
++        let r = i32::from(unsafe { VirtualFree(self.start.as_ptr(),0,0x8000) } == 0);
++        #[cfg(not(windows))]
+         let r = unsafe { libc::munmap(self.start.as_ptr().cast(), self.len) };
+         debug_assert_eq!(r, 0, "munmap failed: errno {}", errno());
+     }
+ }
+ 
++#[cfg(windows)]
++#[link(name="kernel32")]
++unsafe extern "system" {
++    fn VirtualAlloc(base:*mut u8, len:usize, action:u32, protection:u32) -> *mut u8;
++    fn VirtualFree(base:*mut u8, len:usize, action:u32) -> i32;
++}
++
++// Windows AMD64 uses 4 KiB base pages.
++#[cfg(all(windows,target_arch="x86_64"))]
++fn page_size() -> usize { 4096 }
++
++#[cfg(not(windows))]
+ fn page_size() -> usize {
+     // SAFETY: sysconf has no preconditions.
+     let p = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+diff --git a/src/antt/crates/antt-refiner/src/lib.rs b/src/antt/crates/antt-refiner/src/lib.rs
+index 604fa68..604516c 100644
+--- a/src/antt/crates/antt-refiner/src/lib.rs
++++ b/src/antt/crates/antt-refiner/src/lib.rs
+@@ -26,6 +26,7 @@ mod ahead;
+ mod audit;
+ mod block;
+ mod call;
++#[path = "constructors.rs"]
+ mod con;
+ mod cube;
+ mod cx;

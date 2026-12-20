@@ -1,0 +1,71 @@
+--- a/rattle/compiler/antt-facade/src/check.rs
++++ b/rattle/compiler/antt-facade/src/check.rs
+@@ -225,6 +225,8 @@
+ 
+     if project.has_few_mounts && attempt.has_failed() && !attempt.has_fault() {
+         project.libraries = attempt.into_libraries().map_err(fail)?;
++        #[cfg(all(test,windows))]
++        crate::cache_windows::mend_if_requested(&cache);
+         project.has_few_mounts = false;
+         let again = begin(&mut project);
+         intact()?;
+--- a/rattle/compiler/antt-facade/src/lib.rs
++++ b/rattle/compiler/antt-facade/src/lib.rs
+@@ -78,3 +78,9 @@
+ pub fn has_hash(bytes: &[u8], hash: &str) -> bool {
+     antt_elab::artifact::sha256(bytes).strip_prefix("sha256:") == Some(hash)
+ }
++
++#[cfg(all(test,windows))]
++extern crate self as antt_facade;
++#[cfg(all(test,windows))]
++#[path = "../tests/cache.rs"]
++mod cache_windows;
+--- a/rattle/compiler/antt-facade/tests/cache.rs
++++ b/rattle/compiler/antt-facade/tests/cache.rs
+@@ -98,6 +98,7 @@
+ }
+ 
+ /// Checks a module over a file that is mended meanwhile. Returns whether antt checked the first text, which fails.
++#[cfg(not(windows))]
+ fn check_while_mending(cache: &std::path::Path) -> bool {
+     let (folder, pipe) = (cache.with_extension("folder"), cache.join("Base.Gate.oantt"));
+     let file = folder.join("Lib.antt");
+@@ -125,6 +126,37 @@
+     cache.join("Base.Gate.oantt").is_file()
+ }
+ 
++// Windows has no filesystem FIFO. In the unit-test build only, swap the
++// module after the unsuccessful attempt, immediately before retrying it.
++#[cfg(windows)]
++pub(crate) fn mend_if_requested(root: &std::path::Path) {
++    if root != cache("windows-retry") { return; }
++    let folder = root.with_extension("folder");
++    assert!(root.join("Base.Gate.oantt").is_file());
++    std::fs::rename(folder.join("Lib.new"), folder.join("Lib.antt")).unwrap();
++}
++
++#[cfg(windows)]
++#[test]
++fn what_a_second_attempt_accepts_is_checked_in_a_new_folder() {
++    let cache = cache("windows-retry");
++    let folder = cache.with_extension("folder");
++    std::fs::create_dir_all(&folder).unwrap();
++    std::fs::create_dir_all(&cache).unwrap();
++    std::fs::write(folder.join("Lib.antt"), "pub mod Gate\nfrom Base.Gate use gate\n").unwrap();
++    std::fs::write(folder.join("Gate.antt"), "pub gate : Type 1\ngate = Type 0\n").unwrap();
++    std::fs::write(folder.join("Lib.new"), "from Prim.Native.Nat use ℕ\npub zero : ℕ\nzero = 0\n").unwrap();
++    let (mut project, mut module) = (Project::default(), Module::default());
++    let natural = Term::global(path(&["Prim", "Native", "Nat"]), "ℕ");
++    module.define("it", natural, Term::global(path(&["Base"]), "zero"), false, 0);
++    project.add_folder("Base", folder.to_str().unwrap());
++    project.add_module(&path(&["Own"]), module);
++    assert!(antt_facade::check(project, cache.to_str().unwrap(), 4).is_accepted());
++    assert!(!folder.join("Lib.new").exists());
++    assert!(cache.join("run-0/Base.oantt").exists() && cache.join("run-0/Own.oantt").exists());
++}
++
++#[cfg(not(windows))]
+ #[test]
+ fn what_a_second_attempt_accepts_is_checked_in_a_new_folder() {
+     // Rarely, antt only reads ahead in the first text, and checks the mended one. That takes just one attempt.

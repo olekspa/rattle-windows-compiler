@@ -1,0 +1,5 @@
+#[intrinsic = "inputs"]
+pub unsafe fn inputs() -> *const *const u8;
+
+#[intrinsic = "load"]
+pub unsafe fn load<T>(source: *const T) -> T;

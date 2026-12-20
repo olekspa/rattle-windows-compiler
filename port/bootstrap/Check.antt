@@ -1,0 +1,14 @@
+from RattleWin.Front use lower
+from RattleReference.Names.Crates use Crate
+from RattleReference.Prelude use List, accepted, refused, String
+from RattleReference.Prelude.Failures use Failure
+from Prim.Native.String use ◌++◌
+
+abbrev pub status : List Crate → String
+status crates = elim (lower crates tt) [
+  | accepted _ ↦ "lowered"
+  | refused (Failure.invalid why) ↦ "invalid: " ++ why
+  | refused (Failure.undecided why) ↦ "undecided: " ++ why
+  | refused Failure.no_fuel ↦ "no_fuel"
+  | refused (Failure.internal_error why) ↦ "internal_error: " ++ why
+]

@@ -1,0 +1,918 @@
+--- a/antt/crates/antt-cli/src/lib.rs
++++ b/antt/crates/antt-cli/src/lib.rs
+@@ -142,7 +142,7 @@
+ fn usage_text(registry: NativeRegistry) -> String {
+     let mut s = String::from(
+         "usage: antt check [--timings] [--step-limit N] [--memory-limit SIZE] [--arena-nodes N] [-j N] [--allow-holes] [--goals] [--no-advice] [--allow-axioms NAME,…] [--interfaces] [--recheck-links DIR] [--no-cache] [--allow-native-ext EXT,…] FILE|DIR | antt print [--standalone] [--step-limit N] [--memory-limit SIZE] [--arena-nodes N] [-j N] [--interfaces] [--recheck-links DIR] [--no-cache] [--allow-native-ext EXT,…] FILE [NAME] | antt print FILE.oantt | antt print --json [-j N] FILE.oantt…|FILE.iantt…|DIR… | antt print FILE.decls.oantt\n       \
+-         antt nf [--shared] [--whole] [--proofs] [--step-limit N] [--memory-limit SIZE] [--arena-nodes N] [-j N] [--interfaces] [--recheck-links DIR] [--no-cache] [--allow-native-ext EXT,…] FILE NAME | antt type [--step-limit N] [--memory-limit SIZE] [--arena-nodes N] [-j N] [--interfaces] [--recheck-links DIR] [--no-cache] [--allow-native-ext EXT,…] FILE NAME\n       \
++         antt nf [--shared] [--whole] [--proofs] [--step-limit N] [--memory-limit SIZE] [--arena-nodes N] [-j N] [--interfaces] [--recheck-links DIR] [--no-cache] [--allow-native-ext EXT,…] FILE NAME | antt nf --batch [--whole] [--proofs] [checking flags] FILE MANIFEST OUTDIR | antt type [--step-limit N] [--memory-limit SIZE] [--arena-nodes N] [-j N] [--interfaces] [--recheck-links DIR] [--no-cache] [--allow-native-ext EXT,…] FILE NAME\n       \
+          antt fmt [--check | --stdout] [--turn-imports] FILE… | antt lsp [--stdio] | antt info [--json] [--no-cache] [--step-limit N] [--allow-native-ext EXT,…] FILE[:LINE:COL[-LINE:COL]] | antt tokens [--no-cache] [--step-limit N] [--type-limit BYTES] [--allow-native-ext EXT,…] FILE | antt report [--step-limit N] [--memory-limit SIZE] [--arena-nodes N] [--allow-holes] [--goals] [--no-advice] [--allow-axioms NAME,…] [--interfaces] [--recheck-links DIR] [--no-cache] [--allow-native-ext EXT,…] FILE.antt | antt report [--step-limit N] [--memory-limit SIZE] [--arena-nodes N] [-j N] [--declared] [--allow-holes] [--goals] [--allow-axioms NAME,…] [--interfaces] [--recheck-links DIR] [--no-cache] [--allow-native-ext EXT,…] DIR\n       \
+          antt interface [--step-limit N] [--memory-limit SIZE] [--arena-nodes N] [-j N] [--allow-axioms NAME,…] [--allow-native-ext EXT,…] DIR FILE\n       \
+          antt help [COMMAND] | antt COMMAND --help | antt --version\n\
+@@ -238,7 +238,7 @@
+ ];
+ 
+ /// What each flag does, in a line, for a command's own help ([`help_for`]). The usage text has the defaults, and more on some of them.
+-const FLAGS: [(&str, &str); 25] = [
++const FLAGS: [(&str, &str); 26] = [
+     (
+         "--interfaces",
+         "takes the project's interfaces on trust: interfaces that are not of one build can prove ⊥ together",
+@@ -294,6 +294,10 @@
+     (
+         "--shared",
+         "prints the normal form as the text of a module, in definitions that keep the sharing that the value has in memory (surface files)",
++    ),
++    (
++        "--batch",
++        "one UTF-8 name per line of MANIFEST for one surface FILE; writes whole answers to a new OUTDIR as 1.nf, 2.nf, … and stops at the first error",
+     ),
+     (
+         "--whole",
+@@ -5873,6 +5877,7 @@
+     json: bool,
+     shared: bool,
+     whole: bool,
++    batch: bool,
+     proofs: bool,
+     standalone: bool,
+     declared: bool,
+@@ -5941,6 +5946,7 @@
+         json: is(&["info", "print"]) && take_flag(args, "--json"),
+         shared: is(&["nf"]) && take_flag(args, "--shared"),
+         whole: is(&["nf"]) && take_flag(args, "--whole"),
++        batch: is(&["nf"]) && take_flag(args, "--batch"),
+         proofs: is(&["nf"]) && take_flag(args, "--proofs"),
+         standalone: is(&["print"]) && take_flag(args, "--standalone"),
+         declared: is(&["report"]) && take_flag(args, "--declared"),
+@@ -5949,6 +5955,7 @@
+     })
+ }
+ 
++mod batch;
+ mod progress;
+ mod project_yaml;
+ mod sweep;
+@@ -6110,6 +6117,7 @@
+         json,
+         shared,
+         whole,
++        batch,
+         proofs,
+         standalone,
+         declared,
+@@ -6260,7 +6268,22 @@
+             interface(&dir, &to, opts, &Jobs(jobs_or_default(jobs)))
+         });
+     }
++    let whole = whole || batch;
++    let batch_paths = if batch {
++        let [file, manifest, dir] = rest.as_slice() else {
++            say(format_args!("usage: antt nf --batch [flags] FILE MANIFEST OUTDIR"));
++            return ExitCode::from(2);
++        };
++        if shared || !antt_elab::ide::is_surface(file) {
++            say(format_args!("antt nf --batch requires a surface file and cannot use `--shared`"));
++            return ExitCode::from(2);
++        }
++        Some((manifest.clone(), dir.clone()))
++    } else {
++        None
++    };
+     let (file, name) = match (cmd.as_str(), rest.as_slice()) {
++        ("nf", [f, _, _]) if batch => (f.clone(), None),
+         ("check" | "print", [f]) => (f.clone(), None),
+         ("nf" | "type" | "print", [f, n]) => (f.clone(), Some(n.clone())),
+         (_, given) => return miscalled(&cmd, given),
+@@ -6391,190 +6414,222 @@
+                     },
+                 )
+             };
+-            let mut by_need = None;
+-            let serves = &mut |checked: &Checked| {
+-                let of = name.as_deref().filter(|_| alone == Some(Wanted::Value));
+-                by_need = of.map(|name| value(checked, name));
+-                // (a body that has not come unwinds as a limit)
+-                let no_body = |e: &antt_text::refusal::Refusal| {
+-                    e.kind == antt_terms::ErrorKind::ResourceLimit
+-                        && (e.limit).is_none_or(|it| it == antt_terms::store::Resource::Body)
++            let mut session = batch::Session::default();
++            let mut query = |name: Option<String>, dest: Option<&std::path::Path>| {
++                let mut by_need = None;
++                let serves = &mut |checked: &Checked| {
++                    let of = name.as_deref().filter(|_| alone == Some(Wanted::Value));
++                    by_need = of.map(|name| value(checked, name));
++                    // (a body that has not come unwinds as a limit)
++                    let no_body = |e: &antt_text::refusal::Refusal| {
++                        e.kind == antt_terms::ErrorKind::ResourceLimit
++                            && (e.limit).is_none_or(|it| it == antt_terms::store::Resource::Body)
++                    };
++                    (by_need.take_if(|it| checked.has_missed() || it.as_ref().is_err_and(no_body)))
++                        .is_none()
+                 };
+-                (by_need.take_if(|it| checked.has_missed() || it.as_ref().is_err_and(no_body)))
+-                    .is_none()
+-            };
+-            let asked = (name.as_deref(), alone);
+-            let (checked, verdict, refused) =
+-                match checked_naming(&file, &src, asked, serves, opts, &jobs) {
+-                    Ok(it) => it,
+-                    Err(exit) => return exit,
++                let asked = (name.as_deref(), alone);
++                let reused = if let (Some(_), Some(name)) = (dest, name.as_deref()) {
++                    match session.for_name(&file, &src, name, &opts, &jobs) {
++                        Ok(it) => it,
++                        Err(exit) => return exit,
++                    }
++                } else {
++                    None
+                 };
+-            let unsure = |name| may_be_misread((&file, &src), (&checked, verdict), name);
+-            if let Some(exit) = name.as_deref().and_then(unsure) {
+-                let name = antt_elab::names::shown(name.as_deref().unwrap_or_default());
+-                say(format_args!(
+-                    "antt: no answer for `{name}`, because its module was stopped"
+-                ));
+-                return exit;
+-            }
+-            let advice = refused.map_or(WHAT_A_NAME_MAY_BE.to_string(), |why| {
+-                format!(
+-                    "If another file declares it, ask there. At the end of this file: {}",
+-                    why.message
+-                )
+-            });
+-            if cmd == "print" {
+-                let asked = match &name {
+-                    Some(name) => Asked::For(checked.items_written(name)),
+-                    None => Asked::All(checked.own_items()),
++                // A scope-only name (for instance an import alias) needs the ordinary
++                // naming check. Never retain its synthetic ruleset for a later query.
++                let single;
++                let (checked, verdict, refused) = match reused {
++                    Some((checked, verdict)) => (checked, verdict, None),
++                    None => match checked_naming(&file, &src, asked, serves, opts.clone(), &jobs) {
++                        Ok((it, verdict, refused)) => {
++                            single = it;
++                            (&single, verdict, refused)
++                        }
++                        Err(exit) => return exit,
++                    },
+                 };
+-                if let (Asked::For(none), Some(name)) = (&asked, &name)
+-                    && none.is_empty()
+-                {
+-                    let name = antt_elab::names::shown(name);
+-                    // (a name that was refused, or that the check did not come to, is not there for that reason: the status is the check's)
+-                    return match exit_number(verdict) {
+-                        0 => nothing_named(&name, &file, &advice),
+-                        _ => {
++                let unsure = |name| may_be_misread((&file, &src), (checked, verdict), name);
++                if let Some(exit) = name.as_deref().and_then(unsure) {
++                    let name = antt_elab::names::shown(name.as_deref().unwrap_or_default());
++                    say(format_args!(
++                        "antt: no answer for `{name}`, because its module was stopped"
++                    ));
++                    return exit;
++                }
++                let advice = refused.map_or(WHAT_A_NAME_MAY_BE.to_string(), |why| {
++                    format!(
++                        "If another file declares it, ask there. At the end of this file: {}",
++                        why.message
++                    )
++                });
++                if cmd == "print" {
++                    let asked = match &name {
++                        Some(name) => Asked::For(checked.items_written(name)),
++                        None => Asked::All(checked.own_items()),
++                    };
++                    if let (Asked::For(none), Some(name)) = (&asked, &name)
++                        && none.is_empty()
++                    {
++                        let name = antt_elab::names::shown(name);
++                        // (a name that was refused, or that the check did not come to, is not there for that reason: the status is the check's)
++                        return match exit_number(verdict) {
++                            0 => nothing_named(&name, &file, &advice),
++                            _ => {
++                                say(format_args!(
++                                    "antt: the kernel holds nothing named `{name}`, and not every declaration of {file} was admitted: `antt check` says which and why"
++                                ));
++                                exit_status(verdict)
++                            }
++                        };
++                    }
++                    // (the notes first, as below)
++                    if let Some(note) = rests_on(&file, checked, (name.as_deref(), false)) {
++                        say(format_args!("{note}"));
++                    }
++                    // (of one declaration the print is the answer, as `nf`'s and `type`'s is; of the file, a part of the answer may be missing)
++                    let exit = match name {
++                        None if exit_number(verdict) != 0 => {
+                             say(format_args!(
+-                                "antt: the kernel holds nothing named `{name}`, and not every declaration of {file} was admitted: `antt check` says which and why"
++                                "{file}: note: not every declaration was admitted, so this print leaves some out; `antt check` says which and why"
+                             ));
+                             exit_status(verdict)
+                         }
++                        _ => ExitCode::SUCCESS,
++                    };
++                    let turns = |d| checked.out_of_turn(d);
++                    let held = (&checked.globals, &turns as _);
++                    return match print_held(&file, held, asked, standalone, stack) {
++                        Ok(()) => exit,
++                        Err(not_printed) => not_printed,
+                     };
+                 }
+-                // (the notes first, as below)
+-                if let Some(note) = rests_on(&file, &checked, (name.as_deref(), false)) {
+-                    say(format_args!("{note}"));
+-                }
+-                // (of one declaration the print is the answer, as `nf`'s and `type`'s is; of the file, a part of the answer may be missing)
+-                let exit = match name {
+-                    None if exit_number(verdict) != 0 => {
++                let name = name.expect("parsed above");
++                // a line for stderr on what was printed
++                let mut counted = None;
++                let mut way_out = "`--whole` prints all of it";
++                let asked = if shared {
++                    let computing = computing(&antt_elab::names::shown(&name));
++                    use antt_elab::shared::NotShared;
++                    let shared = |_| checked.normal_form_shared(&name, &src, stack);
++                    match progress::shown(&computing, shared) {
++                        Ok(s) => {
++                            counted = Some(format!(
++                                "{file}: {}: printed as {} definition(s); as a graph the value has {} node(s)",
++                                antt_elab::names::shown(&name),
++                                s.definitions,
++                                s.nodes
++                            ));
++                            // (its last line ends the text, and the print below adds the line's end)
++                            Ok(s.text.trim_end().to_string())
++                        }
++                        Err(NotShared::Kernel(e)) => Err(e),
++                        Err(NotShared::Unknown) => Err(antt_text::refusal::Refusal::new(
++                            antt_terms::ErrorKind::UnknownDefinition,
++                            String::new(),
++                        )),
++                        Err(NotShared::Refused(why)) => {
++                            let name = antt_elab::names::shown(&name);
++                            say(format_args!(
++                                "{file}: {name}: checked, but its normal form cannot be printed with its sharing: {why}"
++                            ));
++                            say(format_args!("not printed [NotShared]"));
++                            return ExitCode::from(1);
++                        }
++                    }
++                } else if cmd == "nf" {
++                    let it = by_need.unwrap_or_else(|| value(checked, &name));
++                    it.map(|(text, left)| {
++                        if let Left::AtALimit { .. } = left {
++                            way_out = "Computing all of it stopped at a limit. Try `--whole` with a higher `--step-limit` or `--memory-limit`";
++                        }
++                        let more = match left {
++                            Left::ProofsInATextNotChecked if text.len() <= most => ". This print has not passed a check in this file, so it may not read back",
++                            _ => "",
++                        };
++                        let computed = matches!(left, Left::Nothing | Left::AtALimit { proofs: false });
++                        counted = (!computed).then(|| format!(
++                            "{file}: note: proofs are not computed, so their calls are left as written; `--proofs` computes them{more}"
++                        ));
++                        text
++                    })
++                } else {
++                    checked.type_of(&name, stack)
++                };
++                let shown = match asked {
++                    Ok(s) => Some(s),
++                    Err(e) if e.kind == antt_terms::ErrorKind::UnknownDefinition => None,
++                    Err(e) => {
++                        let name = antt_elab::names::shown(&name);
++                        return checked_but_not_printed(&format!("{file}: {name}"), &e);
++                    }
++                };
++                match shown {
++                    Some(s) => {
++                        if let Some(note) = rests_on(&file, checked, (Some(&name), true)) {
++                            say(format_args!("{note}"));
++                        }
++                        // (These two commands print for a place outside all blocks. `--shared` prints only a closed
++                        // value, which a block's parameters cannot reach.)
++                        if !shared && checked.takes_the_parameters_of_blocks(&name) {
++                            say(format_args!(
++                                "{file}: note: this print is for another file, or a place outside every `mod` block. Under the `mod … where` line or blocks around `{}`, leave out their parameters, at the front and as arguments of the items declared there, and write a constructor at other parameters by its whole path, or it may be refused or mean another term.",
++                                antt_elab::names::shown(&name)
++                            ));
++                        }
++                        if !shared && checked.is_of_a_named_block(&name) {
++                            say(format_args!(
++                                "{file}: note: this print is for a place outside the named blocks. Inside one, a name that it declares hides the file's: `antt info {file}:LINE:COL` shows a type as it is written there."
++                            ));
++                        }
++                        if let Some(line) = antt_elab::report::line_on_a_forms_constant(&s) {
++                            say(format_args!("{file}: note: {line}"));
++                        }
++                        if let Some(counted) = counted {
++                            say(format_args!("{counted}"));
++                        }
++                        if cmd == "nf" && !shared && s.len() > most {
++                            let beginning = antt_elab::message::antt_syntax::clipped(&s, 4096);
++                            out.line(format_args!("{beginning}"));
++                            say(format_args!(
++                                "{file}: {}: its normal form is over 1 MiB long, counting what a print leaves out, so only a beginning is printed, which the kernel has not confirmed and the whole print may spell otherwise. {way_out}",
++                                antt_elab::names::shown(&name)
++                            ));
++                            return ExitCode::from(COULD_NOT_TELL);
++                        }
++                        if let Some(path) = dest {
++                            if let Err(e) = batch::publish(path, &s) {
++                                say(format_args!("antt nf --batch: cannot write {}: {e}", path.display()));
++                                return ExitCode::from(2);
++                            }
++                        } else {
++                            out.line(format_args!("{s}"));
++                        }
++                        ExitCode::SUCCESS
++                    }
++                    None => {
++                        let held = !checked.items_written(&name).is_empty();
++                        let name = antt_elab::names::shown(&name);
++                        let why = match exit_number(verdict) {
++                            _ if held => format!(
++                                ": it is a type or a constructor, or names definitions to unfold. `antt print {file} {name}` prints its declaration, and `antt info {file}:LINE:COL` the type of what is written there"
++                            ),
++                            0 => format!(". {advice}"),
++                            _ => "; not every declaration there was admitted: `antt check` says which and why".into(),
++                        };
+                         say(format_args!(
+-                            "{file}: note: not every declaration was admitted, so this print leaves some out; `antt check` says which and why"
++                            "antt: no admitted definition named `{name}` in {file}{why}"
+                         ));
+-                        exit_status(verdict)
+-                    }
+-                    _ => ExitCode::SUCCESS,
+-                };
+-                let turns = |d| checked.out_of_turn(d);
+-                let held = (&checked.globals, &turns as _);
+-                return match print_held(&file, held, asked, standalone, stack) {
+-                    Ok(()) => exit,
+-                    Err(not_printed) => not_printed,
+-                };
+-            }
+-            let name = name.expect("parsed above");
+-            // a line for stderr on what was printed
+-            let mut counted = None;
+-            let mut way_out = "`--whole` prints all of it";
+-            let asked = if shared {
+-                let computing = computing(&antt_elab::names::shown(&name));
+-                use antt_elab::shared::NotShared;
+-                let shared = |_| checked.normal_form_shared(&name, &src, stack);
+-                match progress::shown(&computing, shared) {
+-                    Ok(s) => {
+-                        counted = Some(format!(
+-                            "{file}: {}: printed as {} definition(s); as a graph the value has {} node(s)",
+-                            antt_elab::names::shown(&name),
+-                            s.definitions,
+-                            s.nodes
+-                        ));
+-                        // (its last line ends the text, and the print below adds the line's end)
+-                        Ok(s.text.trim_end().to_string())
+-                    }
+-                    Err(NotShared::Kernel(e)) => Err(e),
+-                    Err(NotShared::Unknown) => Err(antt_text::refusal::Refusal::new(
+-                        antt_terms::ErrorKind::UnknownDefinition,
+-                        String::new(),
+-                    )),
+-                    Err(NotShared::Refused(why)) => {
+-                        let name = antt_elab::names::shown(&name);
+-                        say(format_args!(
+-                            "{file}: {name}: checked, but its normal form cannot be printed with its sharing: {why}"
+-                        ));
+-                        say(format_args!("not printed [NotShared]"));
+-                        return ExitCode::from(1);
++                        ExitCode::from(2)
+                     }
+                 }
+-            } else if cmd == "nf" {
+-                let it = by_need.unwrap_or_else(|| value(&checked, &name));
+-                it.map(|(text, left)| {
+-                    if let Left::AtALimit { .. } = left {
+-                        way_out = "Computing all of it stopped at a limit. Try `--whole` with a higher `--step-limit` or `--memory-limit`";
+-                    }
+-                    let more = match left {
+-                        Left::ProofsInATextNotChecked if text.len() <= most => ". This print has not passed a check in this file, so it may not read back",
+-                        _ => "",
+-                    };
+-                    let computed = matches!(left, Left::Nothing | Left::AtALimit { proofs: false });
+-                    counted = (!computed).then(|| format!(
+-                        "{file}: note: proofs are not computed, so their calls are left as written; `--proofs` computes them{more}"
+-                    ));
+-                    text
+-                })
+-            } else {
+-                checked.type_of(&name, stack)
+             };
+-            let shown = match asked {
+-                Ok(s) => Some(s),
+-                Err(e) if e.kind == antt_terms::ErrorKind::UnknownDefinition => None,
+-                Err(e) => {
+-                    let name = antt_elab::names::shown(&name);
+-                    return checked_but_not_printed(&format!("{file}: {name}"), &e);
+-                }
+-            };
+-            match shown {
+-                Some(s) => {
+-                    if let Some(note) = rests_on(&file, &checked, (Some(&name), true)) {
+-                        say(format_args!("{note}"));
+-                    }
+-                    // (These two commands print for a place outside all blocks. `--shared` prints only a closed
+-                    // value, which a block's parameters cannot reach.)
+-                    if !shared && checked.takes_the_parameters_of_blocks(&name) {
+-                        say(format_args!(
+-                            "{file}: note: this print is for another file, or a place outside every `mod` block. Under the `mod … where` line or blocks around `{}`, leave out their parameters, at the front and as arguments of the items declared there, and write a constructor at other parameters by its whole path, or it may be refused or mean another term.",
+-                            antt_elab::names::shown(&name)
+-                        ));
+-                    }
+-                    if !shared && checked.is_of_a_named_block(&name) {
+-                        say(format_args!(
+-                            "{file}: note: this print is for a place outside the named blocks. Inside one, a name that it declares hides the file's: `antt info {file}:LINE:COL` shows a type as it is written there."
+-                        ));
+-                    }
+-                    if let Some(line) = antt_elab::report::line_on_a_forms_constant(&s) {
+-                        say(format_args!("{file}: note: {line}"));
+-                    }
+-                    if let Some(counted) = counted {
+-                        say(format_args!("{counted}"));
+-                    }
+-                    if cmd == "nf" && !shared && s.len() > most {
+-                        let beginning = antt_elab::message::antt_syntax::clipped(&s, 4096);
+-                        out.line(format_args!("{beginning}"));
+-                        say(format_args!(
+-                            "{file}: {}: its normal form is over 1 MiB long, counting what a print leaves out, so only a beginning is printed, which the kernel has not confirmed and the whole print may spell otherwise. {way_out}",
+-                            antt_elab::names::shown(&name)
+-                        ));
+-                        return ExitCode::from(COULD_NOT_TELL);
+-                    }
+-                    out.line(format_args!("{s}"));
+-                    ExitCode::SUCCESS
+-                }
+-                None => {
+-                    let held = !checked.items_written(&name).is_empty();
+-                    let name = antt_elab::names::shown(&name);
+-                    let why = match exit_number(verdict) {
+-                        _ if held => format!(
+-                            ": it is a type or a constructor, or names definitions to unfold. `antt print {file} {name}` prints its declaration, and `antt info {file}:LINE:COL` the type of what is written there"
+-                        ),
+-                        0 => format!(". {advice}"),
+-                        _ => "; not every declaration there was admitted: `antt check` says which and why".into(),
+-                    };
+-                    say(format_args!(
+-                        "antt: no admitted definition named `{name}` in {file}{why}"
+-                    ));
+-                    ExitCode::from(2)
+-                }
++            match batch_paths {
++                Some((manifest, dir)) => batch::run(&manifest, &dir, |name, path| {
++                    query(Some(name), Some(path))
++                }),
++                None => query(name, None),
+             }
+         });
+     }
+--- /dev/null
++++ b/antt/crates/antt-cli/src/batch.rs
+@@ -0,0 +1,142 @@
++// Copyright 2026 Anthropic PBC
++// SPDX-License-Identifier: Apache-2.0
++
++//! The manifest and result files of `nf --batch`. A name is never used as a path.
++
++use super::{CheckOptions, Jobs, checked_or_refused, not_a_module, say};
++use antt_elab::session::{Checked, Verdict};
++use std::fs::{self, File};
++use std::io::{self, BufRead, BufReader, Read, Write};
++use std::path::Path;
++use std::process::ExitCode;
++
++const MAX_LINE: u64 = 64 * 1024;
++
++/// A check by need for one name can withhold another value's body. Load the
++/// module and its imports together instead. Each normal form still runs as
++/// its own metered task. Bound the lifetime of the append-only term arena
++/// even for an unbounded stream of queries.
++#[derive(Default)]
++pub(super) struct Session {
++    loaded: Option<(Checked, Verdict)>,
++    remaining: usize,
++    renew_at: [usize; 4],
++}
++
++impl Session {
++    pub(super) fn for_name(
++        &mut self,
++        file: &str,
++        src: &str,
++        name: &str,
++        opts: &CheckOptions,
++        jobs: &Jobs,
++    ) -> Result<Option<(&Checked, Verdict)>, ExitCode> {
++        // Leave room for the next answer. Renew sooner if read-back and
++        // confirmation have added a million entries to any one table, or
++        // used a quarter of the space left in it after checking the file.
++        let grew = self.loaded.as_ref().is_some_and(|(checked, _)| {
++            checked.globals.terms().final_lengths().into_iter()
++                .zip(self.renew_at)
++                .any(|(used, threshold)| used >= threshold)
++        });
++        if self.remaining == 0 || grew {
++            self.loaded = None;
++        }
++        if self.loaded.is_none() {
++            let opts = CheckOptions {
++                session_wanted: true,
++                by_statement: false,
++                ..opts.clone()
++            };
++            let checked = checked_or_refused(file, src, opts, jobs)?;
++            if let Some(exit) = not_a_module(file, src, &checked) {
++                return Err(exit);
++            }
++            let verdict = checked.verdict_were_its_axioms_accepted();
++            let terms = checked.globals.terms();
++            let capacity = terms.shared().capacity();
++            let used = terms.final_lengths();
++            self.renew_at = std::array::from_fn(|i| {
++                let cap = if i == 0 { capacity.nodes } else { capacity.runs };
++                used[i] + ((cap - used[i]) / 4).min(1 << 20)
++            });
++            self.loaded = Some((checked, verdict));
++            self.remaining = 64;
++        }
++        self.remaining -= 1;
++        if self.loaded.as_ref().is_some_and(|(c, _)| c.items_written(name).is_empty()) {
++            // Release the full session before the caller's scope lookup.
++            self.loaded = None;
++        }
++        Ok(self.loaded.as_ref().map(|(c, verdict)| (c, *verdict)))
++    }
++}
++
++/// Keep only the current request and its answer. Stop at the first failure, leaving
++/// the complete prefix available and never reusing a directory from another run.
++pub(super) fn run(
++    manifest: &str,
++    directory: &str,
++    mut query: impl FnMut(String, &Path) -> ExitCode,
++) -> ExitCode {
++    let fail = |why: std::fmt::Arguments<'_>| {
++        say(format_args!("antt nf --batch: {why}"));
++        ExitCode::from(2)
++    };
++    let mut input = match File::open(manifest) {
++        Ok(file) => BufReader::new(file),
++        Err(e) => return fail(format_args!("cannot open {manifest}: {e}")),
++    };
++    let dir = Path::new(directory);
++    for index in 1_u64.. {
++        let mut line = String::new();
++        match (&mut input).take(MAX_LINE + 1).read_line(&mut line) {
++            Ok(0) if index == 1 => return fail(format_args!("{manifest} is empty")),
++            Ok(0) => return ExitCode::SUCCESS,
++            Ok(n) if n as u64 > MAX_LINE => {
++                return fail(format_args!("query {index} exceeds {MAX_LINE} bytes"));
++            }
++            Ok(_) => {}
++            Err(e) => return fail(format_args!("{manifest}, query {index}: {e}")),
++        }
++        if line.ends_with('\n') {
++            line.pop();
++            if line.ends_with('\r') {
++                line.pop();
++            }
++        }
++        if index == 1 && line.starts_with('\u{feff}') {
++            line.remove(0);
++        }
++        if line.trim().is_empty() || line.chars().any(char::is_control) {
++            return fail(format_args!("query {index}: expected one name"));
++        }
++        if index == 1
++            && let Err(e) = fs::create_dir(dir)
++        {
++            return fail(format_args!("cannot create {directory}: {e}"));
++        }
++        let status = query(line, &dir.join(format!("{index}.nf")));
++        if status != ExitCode::SUCCESS {
++            say(format_args!("antt nf --batch: query {index} failed"));
++            return status;
++        }
++    }
++    unreachable!()
++}
++
++/// Match Out::line byte for byte, without making a second copy of a long result.
++pub(super) fn publish(path: &Path, text: &str) -> io::Result<()> {
++    let temp = path.with_extension("partial");
++    let mut file = File::create_new(&temp)?;
++    let written = file
++        .write_all(text.as_bytes())
++        .and_then(|()| file.write_all(b"\n"));
++    drop(file);
++    written
++        .and_then(|()| fs::rename(&temp, path))
++        .inspect_err(|_| {
++            let _ = fs::remove_file(&temp);
++        })
++}
+--- /dev/null
++++ b/antt/crates/antt/tests/cli_nf_batch.rs
+@@ -0,0 +1,291 @@
++// Copyright 2026 Anthropic PBC
++// SPDX-License-Identifier: Apache-2.0
++
++//! `antt nf --batch FILE MANIFEST OUTDIR`: one whole normal form per manifest line, in order.
++
++use std::path::PathBuf;
++use std::process::{Command, Output};
++
++struct Project {
++    dir: PathBuf,
++}
++
++impl Project {
++    fn new(tag: &str) -> Project {
++        // tests/common/consumer.rs uses Unix symlinks. Keep this fixture native to Windows.
++        let pid = std::process::id();
++        let dir = std::env::temp_dir().join(format!("antt-nf-batch-{tag}-{pid}"));
++        std::fs::create_dir(&dir).expect("new private project");
++        let p = Project { dir };
++        std::fs::create_dir(p.dir.join("src")).expect("make project source folder");
++        p.write("antt-project.json", r#"{"name":"batch"}"#);
++        p.write("src/Lib.antt", "pub mod Base\npub mod Main\n");
++        p.write(
++            "src/Base.antt",
++            "pub data Nat : Type 0 where\n  zero : Nat\n  suc : Nat → Nat\n",
++        );
++        p.write(
++            "src/Main.antt",
++            "from batch.Base use Nat, zero, suc\n\n\
++             abbrev pub one : Nat\n\
++             one = suc zero\n\n\
++             abbrev pub two : Nat\n\
++             two = suc one\n\n\
++             abbrev pub café : Nat\n\
++             café = suc (suc zero)\n\n\
++             abbrev evidence : Id Nat zero zero\n\
++             evidence = refl\n\n\
++             abbrev pub witness : Id Nat zero zero\n\
++             witness = evidence\n",
++        );
++        p
++    }
++
++    fn write(&self, file: &str, text: &str) {
++        std::fs::write(self.dir.join(file), text).expect("write project file");
++    }
++
++    fn command(&self) -> Command {
++        let mut command = Command::new(env!("CARGO_BIN_EXE_antt"));
++        command
++            .current_dir(&self.dir)
++            .env("ANTT_NO_PROJECT_YAML", "1")
++            .env("ANTT_CACHE_DIR", self.dir.join("cache"))
++            .env_remove("ANTT_CACHE_DEBUG")
++            .env_remove("XDG_RUNTIME_DIR")
++            .env("TERM", "dumb");
++        command
++    }
++
++    fn run(&self, args: &[&str]) -> Output {
++        self.command().args(args).output().expect("antt runs")
++    }
++
++    fn batch(&self, manifest: &str, outdir: &str, flags: &[&str]) -> Output {
++        let mut args = vec!["nf"];
++        args.extend_from_slice(flags);
++        // `--batch` is a flag: FILE, MANIFEST and OUTDIR are its positional arguments.
++        args.extend(["--batch", "src/Main.antt", manifest, outdir]);
++        self.run(&args)
++    }
++
++    fn nf(&self, name: &str, flags: &[&str]) -> Output {
++        let mut args = vec!["nf"];
++        args.extend_from_slice(flags);
++        args.extend(["src/Main.antt", name]);
++        self.run(&args)
++    }
++
++    fn assert_batch_matches_nf(
++        &self,
++        manifest: &str,
++        outdir: &str,
++        names: &[&str],
++        batch_flags: &[&str],
++        nf_flags: &[&str],
++    ) {
++        let batch = self.batch(manifest, outdir, batch_flags);
++        let stderr = String::from_utf8_lossy(&batch.stderr);
++        assert_eq!(batch.status.code(), Some(0), "{stderr}");
++        assert!(batch.stdout.is_empty(), "batch wrote to stdout: {stderr}");
++
++        for (index, name) in names.iter().enumerate() {
++            let single = self.nf(name, nf_flags);
++            let single_stderr = String::from_utf8_lossy(&single.stderr);
++            assert_eq!(single.status.code(), Some(0), "{name}: {single_stderr}");
++            let got = std::fs::read(self.dir.join(outdir).join(format!("{}.nf", index + 1)))
++                .unwrap_or_else(|e| panic!("query {} ({name}) output: {e}", index + 1));
++            assert_eq!(got, single.stdout, "query {} ({name})", index + 1);
++        }
++    }
++}
++
++impl Drop for Project {
++    fn drop(&mut self) {
++        let _ = std::fs::remove_dir_all(&self.dir);
++    }
++}
++
++/// CRLF and LF lines, a repeated query, a UTF-8 name, imported definitions and a proof all print
++/// the same bytes as independent `nf --whole` calls. Exercise cold, cached, uncached and proof runs.
++#[test]
++fn batch_files_match_independent_whole_normal_forms() {
++    let p = Project::new("normal-forms");
++    let names = ["one", "two", "one", "café", "witness"];
++    p.write("names.txt", "one\r\ntwo\none\r\ncafé\nwitness\r\n");
++
++    // An uncached run and each independent reference check everything afresh.
++    p.assert_batch_matches_nf(
++        "names.txt",
++        "out-no-cache",
++        &names,
++        &["--whole", "--no-cache"],
++        &["--whole", "--no-cache"],
++    );
++
++    // The first default run fills the project's private cache; the second reads it warm.
++    p.assert_batch_matches_nf(
++        "names.txt",
++        "out-cold-cache",
++        &names,
++        &["--whole"],
++        &["--whole"],
++    );
++    p.assert_batch_matches_nf(
++        "names.txt",
++        "out-warm-cache",
++        &names,
++        &["--whole"],
++        &["--whole"],
++    );
++
++    let whole_proof = p.nf("witness", &["--whole", "--no-cache"]);
++    let computed_proof = p.nf("witness", &["--whole", "--proofs", "--no-cache"]);
++    assert_eq!(whole_proof.status.code(), Some(0));
++    assert_eq!(computed_proof.status.code(), Some(0));
++    assert_ne!(
++        whole_proof.stdout, computed_proof.stdout,
++        "--proofs should compute the proof"
++    );
++
++    // Batch implies whole when omitted. This run also checks that --proofs reaches each query.
++    p.assert_batch_matches_nf(
++        "names.txt",
++        "out-proofs",
++        &names,
++        &["--proofs", "--no-cache"],
++        &["--whole", "--proofs", "--no-cache"],
++    );
++}
++
++/// Matching output alone would not catch an implementation that checks the project
++/// afresh for each line. Count the cache's own per-session summaries as well.
++#[test]
++fn several_direct_names_load_the_import_once() {
++    let p = Project::new("loads");
++    p.write("names.txt", "one\ntwo\nwitness\none\n");
++    assert!(p.nf("one", &["--whole"]).status.success());
++    let out = p.command()
++        .env("ANTT_CACHE_DEBUG", "1")
++        .args(["nf", "--batch", "src/Main.antt", "names.txt", "out"])
++        .output()
++        .unwrap();
++    let log = String::from_utf8_lossy(&out.stderr);
++    assert!(out.status.success(), "{log}");
++    assert_eq!(log.matches(" all told: ").count(), 1, "{log}");
++    assert!(log.contains("loaded whole: 1 modules,"), "{log}");
++    assert_eq!(std::fs::read_dir(p.dir.join("out")).unwrap().count(), 4);
++}
++
++#[test]
++fn a_tight_checking_limit_keeps_the_single_query_failure() {
++    let p = Project::new("limited");
++    p.write("names.txt", "one\ntwo\n");
++    let flags = ["--whole", "--no-cache", "--step-limit", "1"];
++    let single = p.nf("one", &flags);
++    let batch = p.batch("names.txt", "out", &flags);
++    assert!(!single.status.success());
++    assert_eq!(single.status.code(), batch.status.code());
++    assert!(batch.stdout.is_empty());
++    assert!(!p.dir.join("out/1.nf").exists());
++    assert!(!p.dir.join("out/2.nf").exists());
++    let log = String::from_utf8_lossy(&batch.stderr);
++    assert!(log.contains("query 1"), "{log}");
++    assert!(log.contains(String::from_utf8_lossy(&single.stderr).as_ref()), "{log}");
++}
++
++/// A missing second name stops the run: its and later outputs are absent, while the first stays.
++#[test]
++fn a_missing_name_keeps_prior_output_and_stops_at_its_query() {
++    let p = Project::new("missing-name");
++    p.write("names.txt", "one\nAbsent\nLaterAbsent\n");
++    let out = p.batch("names.txt", "out", &["--whole"]);
++    let stderr = String::from_utf8_lossy(&out.stderr);
++    assert_eq!(out.status.code(), Some(2), "{stderr}");
++    assert!(out.stdout.is_empty(), "{stderr}");
++    assert!(stderr.contains("query 2"), "{stderr}");
++    assert!(stderr.contains("Absent"), "{stderr}");
++    assert!(!stderr.contains("LaterAbsent"), "did not stop at query 2: {stderr}");
++    assert!(p.dir.join("out/1.nf").is_file(), "{stderr}");
++    assert!(!p.dir.join("out/2.nf").exists(), "{stderr}");
++    assert!(!p.dir.join("out/3.nf").exists(), "{stderr}");
++
++    let missing = p.nf("Absent", &["--whole"]);
++    assert_eq!(missing.status.code(), out.status.code());
++    assert!(stderr.contains(String::from_utf8_lossy(&missing.stderr).as_ref()), "{stderr}");
++    let expected = p.nf("one", &["--whole", "--no-cache"]);
++    assert_eq!(expected.status.code(), Some(0));
++    assert_eq!(std::fs::read(p.dir.join("out/1.nf")).unwrap(), expected.stdout);
++}
++
++/// The bounded session can be renewed without losing a query or a file.
++#[test]
++fn the_query_after_a_session_rollover_keeps_its_number_and_bytes() {
++    let p = Project::new("rollover");
++    p.write("names.txt", &format!("\u{feff}{}two", "one\n".repeat(64)));
++    let out = p.batch("names.txt", "out", &["--no-cache", "-j", "2"]);
++    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
++    let one = p.nf("one", &["--whole", "--no-cache"]);
++    let two = p.nf("two", &["--whole", "--no-cache"]);
++    assert!(one.status.success() && two.status.success());
++    assert_ne!(one.stdout, two.stdout);
++    for i in 1..=65 {
++        let got = std::fs::read(p.dir.join(format!("out/{i}.nf"))).unwrap();
++        assert_eq!(&got, if i == 65 { &two.stdout } else { &one.stdout });
++    }
++}
++
++#[test]
++fn invalid_input_does_not_create_a_result_directory() {
++    let p = Project::new("invalid");
++    for bytes in [vec![], vec![0xff], vec![b'a'; 65537], b"one\ttwo\n".to_vec()] {
++        std::fs::write(p.dir.join("names.txt"), bytes).unwrap();
++        let out = p.batch("names.txt", "out", &[]);
++        assert_eq!(out.status.code(), Some(2));
++        assert!(out.stdout.is_empty());
++        assert!(!p.dir.join("out").exists());
++    }
++    p.write("names.txt", "one\n");
++    for args in [
++        &["nf", "--batch", "--shared", "src/Main.antt", "names.txt", "out"][..],
++        &["nf", "--batch", "src/Main.antt", "names.txt"],
++        &["nf", "--batch", "--batch", "src/Main.antt", "names.txt", "out"],
++        &["nf", "--batch", "Main.core.antt", "names.txt", "out"],
++        &["type", "--batch", "src/Main.antt", "one"],
++    ] {
++        assert_eq!(p.run(args).status.code(), Some(2), "{args:?}");
++        assert!(!p.dir.join("out").exists());
++    }
++}
++
++/// An empty manifest line is malformed and reported with its one-based query number.
++#[test]
++fn an_empty_manifest_line_is_numbered_and_stops_the_run() {
++    let p = Project::new("empty-line");
++    p.write("names.txt", "one\n\ncafé\n");
++    let out = p.batch("names.txt", "out", &["--whole"]);
++    let stderr = String::from_utf8_lossy(&out.stderr);
++    assert_eq!(out.status.code(), Some(2), "{stderr}");
++    assert!(out.stdout.is_empty(), "{stderr}");
++    assert!(stderr.contains("query 2"), "{stderr}");
++    assert!(p.dir.join("out/1.nf").is_file(), "{stderr}");
++    assert!(!p.dir.join("out/2.nf").exists(), "{stderr}");
++    assert!(!p.dir.join("out/3.nf").exists(), "{stderr}");
++    assert!(!stderr.contains("café"), "did not stop at query 2: {stderr}");
++}
++
++/// Batch output is exclusive: an existing directory and its contents are left as they were.
++#[test]
++fn a_preexisting_output_directory_is_rejected_without_changes() {
++    let p = Project::new("existing-output");
++    p.write("names.txt", "one\n");
++    std::fs::create_dir(p.dir.join("out")).expect("pre-create output folder");
++    p.write("out/keep.txt", "keep me\n");
++
++    let out = p.batch("names.txt", "out", &["--whole"]);
++    let stderr = String::from_utf8_lossy(&out.stderr);
++    assert!(!out.status.success(), "existing output directory was accepted");
++    assert!(out.stdout.is_empty(), "{stderr}");
++    assert_eq!(std::fs::read(p.dir.join("out/keep.txt")).unwrap(), b"keep me\n");
++    assert!(!p.dir.join("out/1.nf").exists(), "{stderr}");
++}

@@ -1,0 +1,19 @@
+#[intrinsic = "inputs"]
+pub unsafe fn inputs() -> *const *const u8;
+
+#[intrinsic = "load"]
+pub unsafe fn load<T>(source: *const T) -> T;
+#[intrinsic = "map_pages"]
+pub unsafe fn map_pages(size: usize) -> *mut u8;
+#[system_call = "openat"]
+pub unsafe fn openat(directory: u32, path: *const u8, flags: u32, mode: u32, path_size: usize) -> isize;
+#[system_call = "read"]
+pub unsafe fn read(file: u32, buffer: *mut u8, size: usize) -> isize;
+#[system_call = "close"]
+pub unsafe fn close(file: u32) -> isize;
+#[system_call = "fstat"]
+pub unsafe fn fstat(file: u32, data: *mut u8) -> isize;
+#[system_call = "newfstatat"]
+pub unsafe fn newfstatat(directory: u32, path: *const u8, data: *mut u8, flags: u32) -> isize;
+#[system_call = "statx"]
+pub unsafe fn statx(directory: u32, path: *const u8, flags: u32, mask: u32, data: *mut u8) -> isize;

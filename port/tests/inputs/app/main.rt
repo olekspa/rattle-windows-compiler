@@ -1,0 +1,10 @@
+#[unconfined]
+fn main() -> u8 {
+    let ptr = unsafe { core::operations::inputs() };
+    if ptr as usize == 0 { return 1; }
+    let first = unsafe { core::operations::load(ptr) };
+    if first as usize == 0 { return 2; }
+    let byte = unsafe { core::operations::load(first) };
+    if byte == 0 { 3 } else { 92 }
+}
+

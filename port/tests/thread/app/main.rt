@@ -1,0 +1,17 @@
+#[unconfined]
+unsafe fn worker(word: *mut u32) {
+    unsafe { core::operations::atomic_store(word, 95); }
+    unsafe { core::operations::wake(word, 1); }
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let bytes = unsafe { core::operations::map_pages(4096) };
+    if bytes as usize == 0 { return 1; }
+    let word = bytes as *mut u32;
+    let started = unsafe { core::operations::spawn(worker, word, 1048576) };
+    if !started { return 2; }
+    unsafe { core::operations::wait(word, 0, 3000000000); }
+    let result = unsafe { core::operations::atomic_load(word) };
+    result as u8
+}

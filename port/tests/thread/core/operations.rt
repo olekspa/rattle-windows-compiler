@@ -1,0 +1,12 @@
+#[intrinsic = "spawn"]
+pub unsafe fn spawn<T>(entry: unsafe fn(*mut T), argument: *mut T, stack_size: u64) -> bool;
+#[intrinsic = "atomic_load"]
+pub unsafe fn atomic_load<T>(source: *const T) -> T;
+#[intrinsic = "atomic_store"]
+pub unsafe fn atomic_store<T>(target: *mut T, value: T);
+#[intrinsic = "map_pages"]
+pub unsafe fn map_pages(size: usize) -> *mut u8;
+#[intrinsic = "wait"]
+pub unsafe fn wait(word: *const u32, expected: u32, nanos: u64);
+#[intrinsic = "wake"]
+pub unsafe fn wake(word: *const u32, count: u32);

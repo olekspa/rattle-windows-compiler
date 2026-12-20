@@ -1,0 +1,19 @@
+from RattleWin.Emit use generate
+from Prim.Native.Nat use ℕ
+from RattleWin.Check use status
+from RattleWin.Front use lower
+from RattleReference.Names.Crates use Crate
+from RattleReference.Prelude use List, [], text, accepted, refused, none, Option, String, ◌∷◌
+from RattleLanguage.Syntax use Function
+
+abbrev pub crates : List Crate
+crates = @CRATES@
+
+abbrev pub result : String
+result = status crates
+
+abbrev pub mir : Option Function
+mir = elim (lower crates tt) [ accepted ((p, id), _) ↦ p.functions id | refused _ ↦ none ]
+
+abbrev pub image : Option (List ℕ)
+image = generate crates

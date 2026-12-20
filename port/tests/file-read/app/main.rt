@@ -1,0 +1,21 @@
+#[unconfined]
+fn main() -> u8 {
+    let bounds = unsafe { core::operations::inputs() };
+    let path = unsafe { core::operations::load(bounds) };
+    let fd = unsafe { core::operations::openat(4294967196, path, 524544, 0, 0) };
+    if fd < 0 { return 1; }
+    let buffer = unsafe { core::operations::map_pages(4096) };
+    if buffer as usize == 0 { return 2; }
+    let a = unsafe { core::operations::fstat(fd as u32, buffer) };
+    if a != 0 { return 5; }
+    let b = unsafe { core::operations::newfstatat(4294967196, path, buffer, 0) };
+    if b != 0 { return 6; }
+    let c = unsafe { core::operations::statx(4294967196, path, 0, 2047, buffer) };
+    if c != 0 { return 7; }
+    let count = unsafe { core::operations::read(fd as u32, buffer, 1) };
+    if count != 1 { return 3; }
+    let result = unsafe { core::operations::close(fd as u32) };
+    if result != 0 { return 4; }
+    unsafe { core::operations::load(buffer) }
+}
+

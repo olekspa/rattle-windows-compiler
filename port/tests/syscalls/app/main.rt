@@ -1,0 +1,12 @@
+#[unconfined]
+fn main() -> u8 {
+    let p = unsafe { core::operations::map_pages(4096) };
+    if p as usize == 0 { return 1; }
+    unsafe { core::operations::store(p, 82); }
+    let count = unsafe { core::operations::write(1, p, 1) };
+    if count != 1 { return 2; }
+    let error = unsafe { core::operations::close(4097) };
+    if error != -9 { return 3; }
+    unsafe { core::operations::finish(94); }
+    4
+}

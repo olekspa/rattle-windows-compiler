@@ -1,0 +1,10 @@
+#[system_call = "exit_group"]
+pub unsafe fn finish(status: u8) -> isize;
+#[intrinsic = "map_pages"]
+pub unsafe fn map_pages(size: usize) -> *mut u8;
+#[intrinsic = "store"]
+pub unsafe fn store<T>(target: *mut T, value: T);
+#[system_call = "write"]
+pub unsafe fn write(file: u32, bytes: *const u8, size: usize) -> isize;
+#[system_call = "close"]
+pub unsafe fn close(file: u32) -> isize;

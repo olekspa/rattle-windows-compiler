@@ -1,0 +1,85 @@
+# Copyright 2026 Anthropic PBC
+# SPDX-License-Identifier: Apache-2.0
+
+cargo-features = ["trim-paths"]
+
+[package]
+name = "antt-facade"
+edition = "2024"
+
+[lib]
+path = "../upstream/rattle/compiler/antt-facade/src/lib.rs"
+
+[dependencies]
+antt-elab = { path = "../upstream/antt/crates/antt-elab" }
+antt-meter = { path = "../upstream/antt/crates/antt-meter" }
+antt-native = { path = "../upstream/antt/crates/antt-native" }
+antt-process-sys = { path = "../upstream/antt/crates/antt-process-sys" }
+antt-terms = { path = "../upstream/antt/crates/antt-terms" }
+antt-text = { path = "../upstream/antt/crates/antt-text" }
+
+[workspace]
+
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+trim-paths = "all"
+# antt requires these two of any workspace that links it.
+overflow-checks = true
+package.antt-appendvec.debug-assertions = true
+
+[profile.test]
+opt-level = 1
+debug = 0
+
+[[test]]
+name = "axioms"
+path = "../upstream/rattle/compiler/antt-facade/tests/axioms.rs"
+
+ # Windows cache tests are unit tests to access the test-only retry hook.
+
+[[test]]
+name = "check"
+path = "../upstream/rattle/compiler/antt-facade/tests/check.rs"
+
+[[test]]
+name = "checked_folders"
+path = "../upstream/rattle/compiler/antt-facade/tests/checked_folders.rs"
+
+[[test]]
+name = "definitions"
+path = "../upstream/rattle/compiler/antt-facade/tests/definitions.rs"
+
+[[test]]
+name = "faults"
+path = "../upstream/rattle/compiler/antt-facade/tests/faults.rs"
+
+[[test]]
+name = "imports"
+path = "../upstream/rattle/compiler/antt-facade/tests/imports.rs"
+
+[[test]]
+name = "libraries"
+path = "../upstream/rattle/compiler/antt-facade/tests/libraries.rs"
+
+[[test]]
+name = "linking"
+path = "../upstream/rattle/compiler/antt-facade/tests/linking.rs"
+
+[[test]]
+name = "parsed"
+path = "../upstream/rattle/compiler/antt-facade/tests/parsed.rs"
+
+[[test]]
+name = "parts"
+path = "../upstream/rattle/compiler/antt-facade/tests/parts.rs"
+
+[[test]]
+name = "pieces"
+path = "../upstream/rattle/compiler/antt-facade/tests/pieces.rs"
+
+[[test]]
+name = "terms"
+path = "../upstream/rattle/compiler/antt-facade/tests/terms.rs"
+

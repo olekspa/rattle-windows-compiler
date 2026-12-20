@@ -1,0 +1,47 @@
+-- One Windows image item, encoded independently of the linker and runtime.
+-- Invalid functions are rejected; this path never inserts overflow stubs.
+from Prim.Native.Nat use ℕ, ◌+◌
+from RattleMini.Chunks use Chunk, Datum, bytes_in, literal, pointer, size_of, total, zeros
+from RattleMini.Code use bytes_of, is_valid
+from RattleMini.Control use compiled
+from RattleMini.Data use descriptor_datum, static_datum, table_datum
+from RattleMini.Item use Item, Places, descriptor_item, function_item, static_item, table_item
+from RattleMini.Source use Source
+from RattleReference.Prelude use
+    List, Option, [], false, length, none, some, true, if◌then◌else◌, ◌++◌, ◌==◌, ◌∷◌
+from std.Option use bind
+
+abbrev material : Source → Places → ℕ → Item → Option Datum
+material source places start (function_item callee) =
+    let code = compiled source.declarations places (source.functions callee.id) callee start in
+    if is_valid code
+    then some (record { align = 16; is_writable = false; chunks = [ literal (bytes_of code) ] })
+    else none
+material _ _ _ (descriptor_item it) = some (descriptor_datum it)
+material source _ _ (table_item it) = table_datum source.declarations it
+material source places _ (static_item id) =
+    if id == 2001
+    then some (record { align = 4096; is_writable = false; chunks = [ zeros 4096 ] })
+    else bind (source.statics id) (static_datum source.declarations (λ _. true) places)
+material _ _ _ _ = none
+
+-- Each pointer contributes the same (offset, target, addend) triple as Emit.
+abbrev pointers : Places → ℕ → List Chunk → Option (List ℕ)
+pointers _ _ [] = some []
+pointers places pos (pointer key addend ∷ rest) =
+    bind (places key)
+      λ target. bind (pointers places (pos + 8) rest) λ later. some (pos ∷ target ∷ addend ∷ later)
+pointers places pos (first ∷ rest) = pointers places (pos + size_of first) rest
+
+abbrev pub encode : Source → Places → Item → ℕ → Option (List ℕ)
+encode source places item start = bind (material source places start item) λ payload.
+    bind (pointers places 0 payload.chunks) λ refs.
+      let bytes = bytes_in payload.chunks in
+      let kind : ℕ = elim item [
+        | function_item _ ↦ 1
+        | static_item id ↦ if id == 2001 then 4 else if payload.is_writable then 3 else 2
+        | _ ↦ if payload.is_writable then 3 else 2
+      ] in
+      if length bytes == total payload.chunks
+      then some ([ kind, start, length bytes, length refs ] ++ bytes ++ refs)
+      else none

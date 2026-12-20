@@ -1,0 +1,15 @@
+/tool/
+/cache/
+*.tar.xz
+*.tmp
+*.log
+/src/antt/target/
+*.exe
+*.obj
+*.lib
+*.exp
+*.pdb
+*.dll
+*.elf
+/community/
+/src/

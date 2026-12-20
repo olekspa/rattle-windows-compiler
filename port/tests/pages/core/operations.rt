@@ -1,0 +1,10 @@
+#[intrinsic = "map_pages"]
+pub unsafe fn map_pages(size: usize) -> *mut u8;
+#[intrinsic = "unmap_pages"]
+pub unsafe fn unmap_pages(start: *mut u8, size: usize);
+#[intrinsic = "remap_pages"]
+pub unsafe fn remap_pages(start: *mut u8, size: usize, new_size: usize) -> *mut u8;
+#[intrinsic = "load"]
+pub unsafe fn load<T>(source: *const T) -> T;
+#[intrinsic = "store"]
+pub unsafe fn store<T>(target: *mut T, value: T);
